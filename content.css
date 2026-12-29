@@ -92,9 +92,11 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  background-color: rgba(0, 0, 0, 0.85);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  /* No backdrop-filter here: blurring the full-screen backdrop above the
+     video iframe forces the GPU compositor to re-blur every video frame,
+     which saturates the GPU and makes the player UI (e.g. subtitle menu)
+     laggy. A semi-opaque solid background gives the same look for free. */
+  background-color: rgba(0, 0, 0, 0.92);
   opacity: 0;
   visibility: hidden;
   transition: opacity 0.25s ease, visibility 0.25s ease;

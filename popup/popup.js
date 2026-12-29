@@ -270,58 +270,111 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('detectedState').classList.add('hidden');
   }
 
+  /* ─── Détection URL IMDb robuste (gère /fr/title/, /en/title/, etc.) ── */
+  function isImdbTitleUrl(url) {
+    try {
+      const u = new URL(url);
+      const hostOk = /(^|\.)imdb\.com$/i.test(u.hostname);
+      const pathOk = u.pathname.split('/').includes('title');
+      return hostOk && pathOk;
+    } catch {
+      return false;
+    }
+  }
+
+  function handleDetected(movieData) {
+    if (!movieData) {
+      showNoPage();
+      return;
+    }
+    showDetected(movieData);
+
+    // Auto-heal watchlist with missing or old meta
+    chrome.storage.local.get({ watchlist: [] }, wlData => {
+      let updated = false;
+      const newList = wlData.watchlist.map(m => {
+        if (m.imdbId === movieData.imdbId && m.meta !== movieData.meta) {
+          updated = true;
+          return { ...m, meta: movieData.meta, title: movieData.title, posterSrc: movieData.posterSrc };
+        }
+        return m;
+      });
+      if (updated) {
+        chrome.storage.local.set({ watchlist: newList }, () => {
+          renderWatchlist();
+        });
+      }
+    });
+  }
+
+  /* ─── Récupération des infos avec retry + injection à la volée ── */
+  function tryGetMovieInfo(tab, attempt = 0) {
+    chrome.tabs.sendMessage(tab.id, { action: 'get_movie_info' }, (response) => {
+      // Erreur = content script absent ou pas encore prêt
+      if (chrome.runtime.lastError || !response) {
+        if (attempt < 2) {
+          setTimeout(() => tryGetMovieInfo(tab, attempt + 1), 150);
+          return;
+        }
+
+        // Dernier recours : injecter content.js à la volée (nécessite "scripting")
+        if (chrome.scripting && chrome.scripting.executeScript) {
+          chrome.scripting.executeScript(
+            { target: { tabId: tab.id }, files: ['content.js'] },
+            () => {
+              if (chrome.runtime.lastError) {
+                // Fallback final : storage
+                chrome.storage.local.get(['lastMovie'], d => {
+                  if (d.lastMovie && isImdbTitleUrl(tab.url) && tab.url.includes(d.lastMovie.imdbId)) {
+                    showDetected(d.lastMovie, tab.id);
+                  } else {
+                    showNoPage();
+                  }
+                });
+                return;
+              }
+              // Réessayer une fois après injection
+              chrome.tabs.sendMessage(tab.id, { action: 'get_movie_info' }, (resp) => {
+                if (chrome.runtime.lastError || !resp) {
+                  showNoPage();
+                } else {
+                  showDetected(resp, tab.id);
+                }
+              });
+            }
+          );
+        } else {
+          // Pas d'API scripting : fallback storage
+          chrome.storage.local.get(['lastMovie'], d => {
+            if (d.lastMovie && isImdbTitleUrl(tab.url) && tab.url.includes(d.lastMovie.imdbId)) {
+              showDetected(d.lastMovie, tab.id);
+            } else {
+              showNoPage();
+            }
+          });
+        }
+        return;
+      }
+      showDetected(response, tab.id);
+    });
+  }
+
   /* ─── Bootstrap ────────────────────────────────────────── */
   renderWatchlist();
 
   // Scrape the live tab or show No Page state
   chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
     const tab = tabs[0];
-    const isImdb = tab && tab.url && tab.url.includes('imdb.com/title/');
-
-    if (!isImdb) {
+    if (!tab || !tab.url) {
       showNoPage();
       return;
     }
 
-    function handleDetected(movieData) {
-      if (!movieData) {
-        showNoPage();
-        return;
-      }
-      showDetected(movieData, tab.id);
-
-      // Auto-heal watchlist with missing or old meta
-      chrome.storage.local.get({ watchlist: [] }, wlData => {
-        let updated = false;
-        const newList = wlData.watchlist.map(m => {
-          if (m.imdbId === movieData.imdbId && m.meta !== movieData.meta) {
-            updated = true;
-            return { ...m, meta: movieData.meta, title: movieData.title, posterSrc: movieData.posterSrc };
-          }
-          return m;
-        });
-        if (updated) {
-          chrome.storage.local.set({ watchlist: newList }, () => {
-            renderWatchlist();
-          });
-        }
-      });
+    if (!isImdbTitleUrl(tab.url)) {
+      showNoPage();
+      return;
     }
 
-    // Request fresh info from the active tab's content script
-    chrome.tabs.sendMessage(tab.id, { action: 'get_movie_info' }, (response) => {
-      if (chrome.runtime.lastError || !response) {
-        // Fallback to storage in case content script isn't responsive
-        chrome.storage.local.get(['lastMovie'], d => {
-          if (d.lastMovie && tab.url.includes(d.lastMovie.imdbId)) {
-            handleDetected(d.lastMovie);
-          } else {
-            showNoPage();
-          }
-        });
-        return;
-      }
-      handleDetected(response);
-    });
+    tryGetMovieInfo(tab);
   });
 });

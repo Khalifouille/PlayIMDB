@@ -5,7 +5,8 @@
   "version": "1.0.0",
   "description": "Adds a premium Play button to IMDb movie and TV show pages for seamless streaming.",
   "permissions": [
-    "storage"
+    "storage",
+    "scripting"
   ],
   "host_permissions": [
     "*://*.imdb.com/*",

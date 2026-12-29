@@ -57,16 +57,17 @@
 
   function getImdbInfo() {
     const segments = window.location.pathname.split('/').filter(Boolean);
-    if (segments.length < 2 || segments[0] !== 'title' || !segments[1].startsWith('tt')) {
+    const titleIndex = segments.indexOf('title');
+    if (titleIndex === -1 || !segments[titleIndex + 1] || !segments[titleIndex + 1].startsWith('tt')) {
       return null;
     }
-    const imdb_id = segments[1];
+    const imdb_id = segments[titleIndex + 1].split('?')[0];
 
     let media_type = 'movie'; // default to movie
     const ogTypeElement = document.querySelector('meta[property="og:type"]');
     if (ogTypeElement && ogTypeElement.content) {
       media_type = ogTypeElement.content;
-    } else if (document.body && document.body.innerText.includes('TV Series')) {
+    } else if (document.body && /TV Series|Série télévisée|Série TV|TV Mini Series|Mini-série/i.test(document.body.innerText)) {
       media_type = 'video.tv_show';
     }
 

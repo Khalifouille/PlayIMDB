@@ -8,51 +8,56 @@
   const pipIcon = `<svg viewBox="0 0 24 24"><path d="M19 7h-8v6h8V7zm2-4H3c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16.01H3V4.98h18v14.03z"/></svg>`;
 
   let overlayElement = null;
-
+  let overlayToken = 0;          
   let extensionEnabled = true;
   let hasAutoPlayed = false;
+  let currentImdbId = null;      
+  let rafId = null;             
 
   function init() {
-    // Fetch initial setting
     chrome.storage.local.get({ enableExtension: true }, (settings) => {
       extensionEnabled = settings.enableExtension;
-      if (extensionEnabled) {
-        checkAndInject();
-
-        if (!hasAutoPlayed && window.location.search.includes('play=1') && document.body) {
-          const info = getImdbInfo();
-          if (info) {
-            hasAutoPlayed = true;
-            openPlayer(info);
-          }
-        }
-      } else {
-        removeButton();
-      }
+      handleRouteChange();
     });
 
-    // Observe documentElement for SPA navigations and immediate DOM stream
+    // Observer debouncé via requestAnimationFrame
     const observer = new MutationObserver(() => {
-      if (extensionEnabled) {
-        checkAndInject();
-
-        if (window.location.search.includes('play=1')) {
-          if (!hasAutoPlayed && document.body) {
-            const info = getImdbInfo();
-            if (info) {
-              hasAutoPlayed = true;
-              openPlayer(info);
-            }
-          }
-        } else {
-          hasAutoPlayed = false;
-        }
-      } else {
-        removeButton();
-      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        handleRouteChange();
+      });
     });
 
     observer.observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  function handleRouteChange() {
+    if (!extensionEnabled) {
+      removeButton();
+      return;
+    }
+
+    const info = getImdbInfo();
+    const newId = info ? info.imdb_id : null;
+
+    // #1 — détecte changement de page (SPA) OU h1 réinjecté par React
+    if (newId !== currentImdbId) {
+      currentImdbId = newId;
+      removeButton();
+      if (info) injectButton(info);
+    } else if (info && !document.querySelector('.play-imdb-btn-wrapper')) {
+      injectButton(info);
+    }
+
+    // #2 — play=1 robuste via URLSearchParams
+    const wantsPlay = new URLSearchParams(location.search).get('play') === '1';
+    if (wantsPlay && !hasAutoPlayed && info) {
+      hasAutoPlayed = true;
+      openPlayer(info);
+    } else if (!wantsPlay) {
+      hasAutoPlayed = false;
+    }
   }
 
   function getImdbInfo() {

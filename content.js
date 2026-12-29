@@ -208,8 +208,7 @@
     const iframe = document.createElement('iframe');
     iframe.className = 'play-imdb-iframe';
     iframe.src = video_url;
-    iframe.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write'; 
-    iframe.sandbox = 'allow-scripts allow-same-origin allow-forms allow-presentation';          
+    iframe.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write';
     playerContainer.appendChild(iframe);
 
     // Footer

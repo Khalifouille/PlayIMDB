@@ -8,11 +8,12 @@
   const pipIcon = `<svg viewBox="0 0 24 24"><path d="M19 7h-8v6h8V7zm2-4H3c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 16.01H3V4.98h18v14.03z"/></svg>`;
 
   let overlayElement = null;
-  let overlayToken = 0;          
+  let overlayToken = 0;
   let extensionEnabled = true;
   let hasAutoPlayed = false;
-  let currentImdbId = null;      
-  let rafId = null;             
+  let currentImdbId = null;
+  let rafId = null;
+  let lastSavedImdbId = null; // #5 — évite les écritures storage redondantes
 
   function init() {
     chrome.storage.local.get({ enableExtension: true }, (settings) => {
@@ -20,7 +21,7 @@
       handleRouteChange();
     });
 
-    // Observer debouncé via requestAnimationFrame
+    // #4 — Observer debouncé via requestAnimationFrame
     const observer = new MutationObserver(() => {
       if (rafId !== null) return;
       rafId = requestAnimationFrame(() => {
@@ -79,20 +80,6 @@
     return { imdb_id, media_type };
   }
 
-  function checkAndInject() {
-    const info = getImdbInfo();
-    if (!info) {
-      removeButton();
-      return;
-    }
-
-    if (document.querySelector('.play-imdb-btn-wrapper')) {
-      return; // Already injected for this page state
-    }
-
-    injectButton(info);
-  }
-
   function removeButton() {
     const btn = document.querySelector('.play-imdb-btn-wrapper');
     if (btn) btn.remove();
@@ -142,13 +129,13 @@
     if (!h1) return;
 
     const targetContainer = h1.parentElement;
+    if (!targetContainer) return;
     targetContainer.classList.add('play-imdb-title-grid');
 
-    if (!targetContainer) return;
-
-    // Extract details and save to local storage for the popup
+    // #5 — n'écrit dans storage que si l'ID a changé
     const movieData = scrapeMovieDetails(info);
-    if (movieData) {
+    if (movieData && movieData.imdbId !== lastSavedImdbId) {
+      lastSavedImdbId = movieData.imdbId;
       chrome.storage.local.set({ lastMovie: movieData });
     }
 
@@ -166,8 +153,6 @@
     });
 
     wrapper.appendChild(btn);
-
-    // Append inside the title/meta container
     targetContainer.appendChild(wrapper);
   }
 
@@ -182,99 +167,114 @@
 
   function openPlayer(info) {
     if (overlayElement) return;
-    overlayToken++;              
+    overlayToken++;
     const myToken = overlayToken;
 
-    const video_url = getVideoUrl(info);
+    // #3 — try/catch pour ne jamais laisser body bloqué en no-scroll
+    try {
+      const video_url = getVideoUrl(info);
 
-    overlayElement = document.createElement('div');
-    overlayElement.className = 'play-imdb-overlay';
-    overlayElement.setAttribute('role', 'dialog');
-    overlayElement.setAttribute('aria-modal', 'true');
+      overlayElement = document.createElement('div');
+      overlayElement.className = 'play-imdb-overlay';
+      overlayElement.setAttribute('role', 'dialog');
+      overlayElement.setAttribute('aria-modal', 'true');
 
-    // Header
-    const header = document.createElement('div');
-    header.className = 'play-imdb-overlay-header';
-    const closeBtn = document.createElement('button');
-    closeBtn.className = 'play-imdb-close-btn';
-    closeBtn.setAttribute('aria-label', 'Close player');
-    closeBtn.innerHTML = closeIcon;
-    closeBtn.addEventListener('click', closePlayer);
-    header.appendChild(closeBtn);
+      // Header
+      const header = document.createElement('div');
+      header.className = 'play-imdb-overlay-header';
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'play-imdb-close-btn';
+      closeBtn.setAttribute('aria-label', 'Close player');
+      closeBtn.innerHTML = closeIcon;
+      closeBtn.addEventListener('click', closePlayer);
+      header.appendChild(closeBtn);
 
-    // Player Container
-    const playerContainer = document.createElement('div');
-    playerContainer.className = 'play-imdb-player-container';
-    const iframe = document.createElement('iframe');
-    iframe.className = 'play-imdb-iframe';
-    iframe.src = video_url;
-    iframe.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write';
-    playerContainer.appendChild(iframe);
+      // Player Container
+      const playerContainer = document.createElement('div');
+      playerContainer.className = 'play-imdb-player-container';
+      const iframe = document.createElement('iframe');
+      iframe.className = 'play-imdb-iframe';
+      iframe.src = video_url;
+      // #7 — allow complet, pas de sandbox (provider incompatible)
+      iframe.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write';
+      playerContainer.appendChild(iframe);
 
-    // Footer
-    const footer = document.createElement('div');
-    footer.className = 'play-imdb-overlay-footer';
-    if ('documentPictureInPicture' in window) {
-      const pipBtn = document.createElement('button');
-      pipBtn.className = 'play-imdb-pip-btn';
-      pipBtn.innerHTML = `Picture-in-Picture (PiP) ${pipIcon}`;
-      pipBtn.addEventListener('click', async () => {
-        try {
-          const pipWindow = await window.documentPictureInPicture.requestWindow({ width: 800, height: 450 });
+      // Footer
+      const footer = document.createElement('div');
+      footer.className = 'play-imdb-overlay-footer';
+      if ('documentPictureInPicture' in window) {
+        const pipBtn = document.createElement('button');
+        pipBtn.className = 'play-imdb-pip-btn';
+        pipBtn.innerHTML = `Picture-in-Picture (PiP) ${pipIcon}`;
+        pipBtn.addEventListener('click', async () => {
+          try {
+            const pipWindow = await window.documentPictureInPicture.requestWindow({ width: 800, height: 450 });
 
-          const style = pipWindow.document.createElement('style');
-          style.textContent = `
-            body { margin: 0; padding: 0; background: #000; overflow: hidden; }
-            iframe { width: 100vw; height: 100vh; border: none; display: block; }
-          `;
-          pipWindow.document.head.appendChild(style);
+            const style = pipWindow.document.createElement('style');
+            style.textContent = `
+              body { margin: 0; padding: 0; background: #000; overflow: hidden; }
+              iframe { width: 100vw; height: 100vh; border: none; display: block; }
+            `;
+            pipWindow.document.head.appendChild(style);
 
-          // Move iframe to PiP window
-          pipWindow.document.body.appendChild(iframe);
+            pipWindow.document.body.appendChild(iframe);
 
-          pipWindow.addEventListener('pagehide', () => {
-            // Move iframe back to overlay when PiP closes
-            if (playerContainer) {
-              playerContainer.appendChild(iframe);
-            }
-          });
+            pipWindow.addEventListener('pagehide', () => {
+              if (playerContainer) {
+                playerContainer.appendChild(iframe);
+              }
+            });
 
-          overlayElement._pipWindow = pipWindow;
-        } catch (e) {
-          console.error('Failed to open PiP', e);
-        }
+            overlayElement._pipWindow = pipWindow;
+          } catch (e) {
+            console.error('Failed to open PiP', e);
+          }
+        });
+        footer.appendChild(pipBtn);
+      }
+
+      const newTabBtn = document.createElement('button');
+      newTabBtn.className = 'play-imdb-new-tab-btn';
+      newTabBtn.innerHTML = `Open in New Tab ${newTabIcon}`;
+      newTabBtn.addEventListener('click', () => {
+        chrome.runtime.sendMessage({ action: 'open_new_tab', url: video_url });
       });
-      footer.appendChild(pipBtn);
+      footer.appendChild(newTabBtn);
+
+      overlayElement.appendChild(header);
+      overlayElement.appendChild(playerContainer);
+      overlayElement.appendChild(footer);
+
+      // #11 — mémorise le focus précédent pour le restaurer à la fermeture
+      overlayElement._previousActive = document.activeElement;
+
+      document.body.appendChild(overlayElement);
+      document.body.classList.add('play-imdb-no-scroll');
+
+      // Force reflow
+      void overlayElement.offsetWidth;
+      overlayElement.classList.add('play-imdb-active');
+
+      // Event Listeners
+      overlayElement.addEventListener('click', (e) => {
+        if (e.target === overlayElement) closePlayer();
+      });
+
+      document.addEventListener('keydown', handleKeyDown);
+      document.addEventListener('keydown', trapFocus); // #11
+
+      closeBtn.focus();
+    } catch (err) {
+      console.error('[Play IMDb] openPlayer failed:', err);
+      // Nettoyage en cas d'échec
+      document.body.classList.remove('play-imdb-no-scroll');
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', trapFocus);
+      if (overlayElement) {
+        overlayElement.remove();
+        overlayElement = null;
+      }
     }
-
-    const newTabBtn = document.createElement('button');
-    newTabBtn.className = 'play-imdb-new-tab-btn';
-    newTabBtn.innerHTML = `Open in New Tab ${newTabIcon}`;
-    newTabBtn.addEventListener('click', () => {
-      chrome.runtime.sendMessage({ action: 'open_new_tab', url: video_url });
-    });
-    footer.appendChild(newTabBtn);
-
-    overlayElement.appendChild(header);
-    overlayElement.appendChild(playerContainer);
-    overlayElement.appendChild(footer);
-
-    document.body.appendChild(overlayElement);
-    document.body.classList.add('play-imdb-no-scroll');
-
-    // Force reflow
-    void overlayElement.offsetWidth;
-    overlayElement.classList.add('play-imdb-active');
-
-    // Event Listeners
-    overlayElement.addEventListener('click', (e) => {
-      if (e.target === overlayElement) closePlayer();
-    });
-
-    document.addEventListener('keydown', handleKeyDown);
-
-    // Focus management
-    closeBtn.focus();
   }
 
   function closePlayer() {
@@ -288,6 +288,13 @@
     overlayElement.classList.remove('play-imdb-active');
     document.body.classList.remove('play-imdb-no-scroll');
     document.removeEventListener('keydown', handleKeyDown);
+    document.removeEventListener('keydown', trapFocus); // #11
+
+    // #11 — restaure le focus
+    const prev = overlayElement._previousActive;
+    if (prev && typeof prev.focus === 'function') {
+      try { prev.focus(); } catch { /* ignore */ }
+    }
 
     setTimeout(() => {
       if (overlayToken === myToken && overlayElement) {
@@ -300,6 +307,23 @@
   function handleKeyDown(e) {
     if (e.key === 'Escape') {
       closePlayer();
+    }
+  }
+
+  // #11 — Focus trap dans le modal
+  function trapFocus(e) {
+    if (e.key !== 'Tab' || !overlayElement) return;
+    const f = [...overlayElement.querySelectorAll(
+      'button, iframe, [href], input, [tabindex]:not([tabindex="-1"])'
+    )].filter(el => el.offsetParent !== null);
+    if (!f.length) return;
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
     }
   }
 

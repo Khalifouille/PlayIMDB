@@ -182,6 +182,8 @@
 
   function openPlayer(info) {
     if (overlayElement) return;
+    overlayToken++;              
+    const myToken = overlayToken;
 
     const video_url = getVideoUrl(info);
 
@@ -277,6 +279,7 @@
 
   function closePlayer() {
     if (!overlayElement) return;
+    const myToken = overlayToken;
 
     if (overlayElement._pipWindow && !overlayElement._pipWindow.closed) {
       overlayElement._pipWindow.close();
@@ -286,9 +289,8 @@
     document.body.classList.remove('play-imdb-no-scroll');
     document.removeEventListener('keydown', handleKeyDown);
 
-    // Wait for transition to finish before removing
     setTimeout(() => {
-      if (overlayElement) {
+      if (overlayToken === myToken && overlayElement) {
         overlayElement.remove();
         overlayElement = null;
       }

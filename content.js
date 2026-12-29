@@ -307,14 +307,21 @@
   // Listen for messages from popup
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === 'open_player') {
-      openPlayer({ imdb_id: request.url.split('/').pop(), media_type: 'custom', customUrl: request.url });
+      try {
+        const u = new URL(request.url);
+        if (!['https:', 'http:'].includes(u.protocol) ||
+            !u.hostname.endsWith('garageband.rocks')) {
+          sendResponse({ error: 'invalid_url' });
+          return;
+        }
+        openPlayer({ imdb_id: request.url.split('/').pop(), media_type: 'custom', customUrl: request.url });
+        sendResponse({ success: true });
+      } catch {
+        sendResponse({ error: 'invalid_url' });
+      }
     } else if (request.action === 'get_movie_info') {
       const info = getImdbInfo();
-      if (info) {
-        sendResponse(scrapeMovieDetails(info));
-      } else {
-        sendResponse(null);
-      }
+      sendResponse(info ? scrapeMovieDetails(info) : null);
     }
   });
 

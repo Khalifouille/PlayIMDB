@@ -74,13 +74,11 @@ document.addEventListener('DOMContentLoaded', () => {
     getWatchlist(list => {
       watchlistCountEl.textContent = list.length;
 
-      // Determine existing IDs in DOM
       const existing = new Set(
         [...watchlistContainer.querySelectorAll('.wl-card')].map(el => el.dataset.id)
       );
       const incoming = new Set(list.map(m => m.imdbId));
 
-      // Remove cards that are no longer in list
       watchlistContainer.querySelectorAll('.wl-card').forEach(card => {
         if (!incoming.has(card.dataset.id)) {
           card.classList.add('removing');
@@ -88,7 +86,6 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       });
 
-      // Show/hide empty state
       let emptyEl = document.getElementById('emptyWatchlist');
       if (list.length === 0) {
         if (!emptyEl) {
@@ -107,9 +104,8 @@ document.addEventListener('DOMContentLoaded', () => {
         emptyEl.remove();
       }
 
-      // Add new cards
       list.forEach(movie => {
-        if (existing.has(movie.imdbId)) return; // already rendered
+        if (existing.has(movie.imdbId)) return;
         const card = createWatchlistCard(movie);
         watchlistContainer.appendChild(card);
       });
@@ -211,7 +207,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnCheckUpdates) {
     btnCheckUpdates.addEventListener('click', async () => {
-      // If an update was found, this button turns into a link to the release page
       if (btnCheckUpdates.dataset.url) {
         chrome.tabs.create({ url: btnCheckUpdates.dataset.url });
         return;
@@ -225,11 +220,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const response = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`);
         if (!response.ok) throw new Error('API request failed');
         const data = await response.json();
-        
-        // Strip 'v' prefix if present
         const latestTag = data.tag_name.replace(/^v/, '');
-        
-        // Compare semantic version (e.g., "1.0.1" > "1.0.0")
+
         if (compareVersions(latestTag, currentVersion) > 0) {
           btnCheckUpdates.innerHTML = `Update Available (v${latestTag})`;
           btnCheckUpdates.style.color = 'var(--accent)';
@@ -252,6 +244,22 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 2000);
       }
     });
+  }
+
+  /* ─── Construction URL provider (alignée sur content.js) ── */
+  function buildVideoUrl(info) {
+    const BASE = 'https://proxy.garageband.rocks/embed';
+    if (info.media_type === 'video.episode') {
+      const tvId = info.seriesId || info.imdbId;
+      if (info.season != null && info.episode != null) {
+        return `${BASE}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(info.season)}/${encodeURIComponent(info.episode)}?autonext=1`;
+      }
+      return `${BASE}/tv/${encodeURIComponent(tvId)}?autonext=1`;
+    }
+    if (info.media_type === 'video.tv_show') {
+      return `${BASE}/tv/${encodeURIComponent(info.imdbId)}?autonext=1`;
+    }
+    return `${BASE}/movie/${encodeURIComponent(info.imdbId)}`;
   }
 
   /* ─── Populate movie info ──────────────────────────────── */
@@ -279,16 +287,8 @@ document.addEventListener('DOMContentLoaded', () => {
     newTabBtn.disabled = false;
     qaWatchlist.disabled = false;
 
-    let videoUrl = `https://proxy.garageband.rocks/embed/movie/${info.imdbId}`;
-    if (info.media_type === 'video.tv_show' || info.media_type === 'video.episode') {
-      const tvId = info.seriesId || info.imdbId;
-      videoUrl = `https://proxy.garageband.rocks/embed/tv/${tvId}?autonext=1`;
-      if (info.media_type === 'video.episode' && info.season != null && info.episode != null) {
-        videoUrl += `&season=${encodeURIComponent(info.season)}&episode=${encodeURIComponent(info.episode)}`;
-      }
-    }
+    const videoUrl = buildVideoUrl(info);
 
-    // Clone to strip old listeners
     const pb2 = playBtn.cloneNode(true);
     playBtn.replaceWith(pb2);
     pb2.addEventListener('click', () => {
@@ -319,7 +319,6 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('detectedState').classList.add('hidden');
   }
 
-  /* ─── Détection URL IMDb robuste (gère /fr/title/, /en/title/, etc.) ── */
   function isImdbTitleUrl(url) {
     try {
       const u = new URL(url);
@@ -338,7 +337,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     showDetected(movieData);
 
-    // Auto-heal watchlist with missing or old meta
     chrome.storage.local.get({ watchlist: [] }, wlData => {
       let updated = false;
       const newList = wlData.watchlist.map(m => {
@@ -356,23 +354,19 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  /* ─── Récupération des infos avec retry + injection à la volée ── */
   function tryGetMovieInfo(tab, attempt = 0) {
     chrome.tabs.sendMessage(tab.id, { action: 'get_movie_info' }, (response) => {
-      // Erreur = content script absent ou pas encore prêt
       if (chrome.runtime.lastError || !response) {
         if (attempt < 2) {
           setTimeout(() => tryGetMovieInfo(tab, attempt + 1), 150);
           return;
         }
 
-        // Dernier recours : injecter content.js à la volée (nécessite "scripting")
         if (chrome.scripting && chrome.scripting.executeScript) {
           chrome.scripting.executeScript(
             { target: { tabId: tab.id }, files: ['content.js'] },
             () => {
               if (chrome.runtime.lastError) {
-                // Fallback final : storage
                 chrome.storage.local.get(['lastMovie'], d => {
                   if (d.lastMovie && isImdbTitleUrl(tab.url) && tab.url.includes(d.lastMovie.imdbId)) {
                     showDetected(d.lastMovie, tab.id);
@@ -382,7 +376,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
                 return;
               }
-              // Réessayer une fois après injection
               chrome.tabs.sendMessage(tab.id, { action: 'get_movie_info' }, (resp) => {
                 if (chrome.runtime.lastError || !resp) {
                   showNoPage();
@@ -393,7 +386,6 @@ document.addEventListener('DOMContentLoaded', () => {
             }
           );
         } else {
-          // Pas d'API scripting : fallback storage
           chrome.storage.local.get(['lastMovie'], d => {
             if (d.lastMovie && isImdbTitleUrl(tab.url) && tab.url.includes(d.lastMovie.imdbId)) {
               showDetected(d.lastMovie, tab.id);
@@ -408,22 +400,18 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  /* ─── Bootstrap ────────────────────────────────────────── */
   renderWatchlist();
 
-  // Scrape the live tab or show No Page state
   chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
     const tab = tabs[0];
     if (!tab || !tab.url) {
       showNoPage();
       return;
     }
-
     if (!isImdbTitleUrl(tab.url)) {
       showNoPage();
       return;
     }
-
     tryGetMovieInfo(tab);
   });
 });

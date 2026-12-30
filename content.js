@@ -13,8 +13,8 @@
   let hasAutoPlayed = false;
   let currentImdbId = null;
   let rafId = null;
-  let lastSavedImdbId = null; // #5 — évite les écritures storage redondantes
-  let buttonContainer = null; // conteneur h1 sur lequel la classe de grille a été posée
+  let lastSavedImdbId = null;
+  let buttonContainer = null;
 
   const PRIMARY_LD_TYPES = ['Movie', 'TVSeries', 'TVMiniSeries', 'TVEpisode', 'TVMovie', 'TVSpecial', 'VideoGame', 'TVSeason'];
 
@@ -24,7 +24,6 @@
       handleRouteChange();
     });
 
-    // #4 — Observer debouncé via requestAnimationFrame
     const observer = new MutationObserver(() => {
       if (rafId !== null) return;
       rafId = requestAnimationFrame(() => {
@@ -44,11 +43,8 @@
 
     const newId = getImdbIdFromUrl();
 
-    // #1 — détecte changement de page (SPA) OU h1 réinjecté par React
     if (newId !== currentImdbId) {
       currentImdbId = newId;
-      // Changement de route : on ferme le player immédiatement (sans animation)
-      // pour qu'il ne reste pas au-dessus de la nouvelle page.
       if (overlayElement) closePlayer(true);
       removeButton();
       if (newId) {
@@ -60,14 +56,12 @@
       if (info) injectButton(info);
     }
 
-    // #2 — play=1 robuste via URLSearchParams
     const wantsPlay = new URLSearchParams(location.search).get('play') === '1';
     if (wantsPlay && !hasAutoPlayed && newId) {
       const info = getImdbInfo();
       if (info) {
         hasAutoPlayed = true;
         openPlayer(info);
-        // Retire play=1 de l'URL : un refresh ne rouvrira pas le player.
         try {
           const cleanUrl = new URL(location.href);
           cleanUrl.searchParams.delete('play');
@@ -104,7 +98,7 @@
       if (!raw) return;
       try {
         add(JSON.parse(raw));
-      } catch { /* JSON-LD invalide : ignoré */ }
+      } catch { /* ignore */ }
     });
     return entities;
   }
@@ -120,7 +114,14 @@
     const candidates = entities.filter((entity) => ldTypes(entity).some((type) => PRIMARY_LD_TYPES.includes(type)));
     if (!candidates.length) return null;
 
-    // 1. Entité dont l'URL/@id correspond à l'ID de la page courante
+    // Sur une page d'épisode, le JSON-LD contient à la fois TVSeries (série
+    // parente) et TVEpisode (l'épisode affiché). On doit toujours privilégier
+    // TVEpisode, car c'est lui qui porte seasonNumber/episodeNumber.
+    const episode = candidates.find((entity) => ldTypes(entity).includes('TVEpisode'));
+    if (episode) return episode;
+
+    // Sinon (film ou page série), on cherche l'entité dont l'URL/@id correspond
+    // à l'ID de la page courante.
     const pageId = getImdbIdFromUrl();
     if (pageId) {
       const exact = candidates.find((entity) =>
@@ -128,10 +129,6 @@
       );
       if (exact) return exact;
     }
-    // 2. Une page épisode peut contenir à la fois TVSeries et TVEpisode :
-    //    on privilégie toujours TVEpisode.
-    const episode = candidates.find((entity) => ldTypes(entity).includes('TVEpisode'));
-    if (episode) return episode;
     return candidates[0];
   }
 
@@ -191,7 +188,6 @@
       }
     }
     if (!seriesLink) {
-      // Dernier recours : remonter depuis le h1 vers un lien de série proche.
       const h1 = document.querySelector('h1');
       const scope = h1 && (
         h1.closest('[data-testid="hero-title-block"], section') ||
@@ -234,7 +230,7 @@
       for (const el of candidates) {
         const text = (el.textContent || '').trim();
         if (!text || text.length > 160) continue;
-        const match = /Season\s*(\d+)\D{1,20}Episode\s*(\d+)/i.exec(text);
+        const match = /(?:Season|Saison)\s*(\d+)\D{1,20}(?:Episode|Épisode|Ep)\s*(\d+)/i.exec(text);
         if (match) {
           season = Number(match[1]);
           episode = Number(match[2]);
@@ -246,8 +242,6 @@
       context.season = season;
       context.episode = episode;
     }
-    // Un lien générique trouvé près du h1 ne suffit pas : sans motif SxxEyy,
-    // on risque de confondre une page série avec une page épisode.
     if (!explicitSeriesLink && season == null) return {};
     return context;
   }
@@ -258,7 +252,6 @@
     if (types.includes('TVEpisode')) return 'video.episode';
     if (types.some((type) => type === 'Movie' || type === 'TVMovie' || type === 'TVSpecial' || type === 'VideoGame')) return 'video.movie';
 
-    // Fallback : meta og:type (plus de lecture coûteuse de body.innerText)
     const ogType = document.querySelector('meta[property="og:type"]');
     if (ogType && ogType.content) {
       const value = ogType.content.trim();
@@ -275,15 +268,19 @@
     const entity = findTitleEntity();
     let media_type = resolveMediaType(entity);
     let context = extractEpisodeContext(entity);
-    // Si le JSON-LD est incomplet (TVEpisode sans partOfSeries, page avec
-    // seulement l'entité TVSeries, etc.), on complète avec le DOM.
+
+    // Complète avec le DOM si le JSON-LD n'a pas tout
     if (media_type !== 'video.tv_show' &&
         (!context.seriesId || context.season == null || context.episode == null)) {
       const domContext = extractEpisodeContextFromDom(imdb_id);
-      if (domContext.seriesId) {
-        context = { ...domContext, ...context };
-        if (!context.seriesId) context.seriesId = domContext.seriesId;
-        if (media_type !== 'video.episode') media_type = 'video.episode';
+      context = {
+        seriesId: context.seriesId || domContext.seriesId,
+        seriesTitle: context.seriesTitle || domContext.seriesTitle,
+        season: context.season != null ? context.season : domContext.season,
+        episode: context.episode != null ? context.episode : domContext.episode
+      };
+      if (context.seriesId && media_type !== 'video.episode') {
+        media_type = 'video.episode';
       }
     }
     return { imdb_id, media_type, ...context };
@@ -364,17 +361,6 @@
     const isoDuration = entity && (entity.duration || (entity.partOfSeries && entity.partOfSeries.duration));
     runtime = formatIsoDuration(isoDuration);
     if (episodePageWithoutEpisodeEntity || !runtime) {
-      const domRuntime = (() => {
-        for (const ul of document.querySelectorAll('ul.ipc-inline-list')) {
-          const texts = [...ul.children].map((li) => li.innerText.trim());
-          const found = texts.find((text) => /^\d+h( \d+m)?$|^\d+m$/.test(text));
-          if (found) return found;
-        }
-        return '';
-      })();
-      if (domRuntime) runtime = domRuntime;
-    }
-    if (!runtime) {
       for (const ul of document.querySelectorAll('ul.ipc-inline-list')) {
         const texts = [...ul.children].map((li) => li.innerText.trim());
         const found = texts.find((text) => /^\d+h( \d+m)?$|^\d+m$/.test(text));
@@ -419,7 +405,6 @@
       genres: genres,
       contentRating: entity && typeof entity.contentRating === 'string' ? entity.contentRating : '',
       description: entity && typeof entity.description === 'string' ? entity.description : '',
-      // Contexte série/épisode (TVEpisode)
       season: season != null ? season : null,
       episode: episode != null ? episode : null,
       seriesId: info.seriesId || context.seriesId || null,
@@ -436,7 +421,6 @@
     targetContainer.classList.add('play-imdb-title-grid');
     buttonContainer = targetContainer;
 
-    // #5 — n'écrit dans storage que si l'ID a changé
     const movieData = scrapeMovieDetails(info);
     if (movieData && movieData.imdbId !== lastSavedImdbId) {
       lastSavedImdbId = movieData.imdbId;
@@ -453,8 +437,6 @@
 
     btn.addEventListener('click', (e) => {
       e.preventDefault();
-      // Re-lit les métadonnées au clic : le JSON-LD peut avoir été injecté
-      // après le premier rendu de la page.
       openPlayer(getImdbInfo() || info);
     });
 
@@ -464,25 +446,30 @@
 
   function getVideoUrl(info) {
     if (info.customUrl) return info.customUrl;
-    let video_url = `${BASE_URL}/movie/${info.imdb_id}`;
-    if (info.media_type === 'video.tv_show' || info.media_type === 'video.episode') {
-      // Pour un épisode, le provider attend l'ID de la série + la saison et
-      // l'épisode en query string (et non l'ID IMDb de l'épisode).
+
+    if (info.media_type === 'video.episode') {
+      // Le provider attend /embed/tv/{series_id}/{season}/{episode}
+      // (et non l'ID IMDb de l'épisode).
       const tvId = info.seriesId || info.imdb_id;
-      video_url = `${BASE_URL}/tv/${tvId}?autonext=1`;
-      if (info.media_type === 'video.episode' && info.season != null && info.episode != null) {
-        video_url += `&season=${encodeURIComponent(info.season)}&episode=${encodeURIComponent(info.episode)}`;
+      const hasSE = info.season != null && info.episode != null;
+      if (hasSE) {
+        return `${BASE_URL}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(info.season)}/${encodeURIComponent(info.episode)}?autonext=1`;
       }
+      // Fallback : si l'ID URL n'est pas l'ID série (cas rare), on passe par la page série.
+      return `${BASE_URL}/tv/${encodeURIComponent(tvId)}?autonext=1`;
     }
-    return video_url;
+
+    if (info.media_type === 'video.tv_show') {
+      return `${BASE_URL}/tv/${encodeURIComponent(info.imdb_id)}?autonext=1`;
+    }
+
+    return `${BASE_URL}/movie/${encodeURIComponent(info.imdb_id)}`;
   }
 
   function openPlayer(info) {
     if (overlayElement) return;
     overlayToken++;
-    const myToken = overlayToken;
 
-    // #3 — try/catch pour ne jamais laisser body bloqué en no-scroll
     try {
       const video_url = getVideoUrl(info);
 
@@ -491,7 +478,6 @@
       overlayElement.setAttribute('role', 'dialog');
       overlayElement.setAttribute('aria-modal', 'true');
 
-      // Header
       const header = document.createElement('div');
       header.className = 'play-imdb-overlay-header';
       const closeBtn = document.createElement('button');
@@ -501,17 +487,14 @@
       closeBtn.addEventListener('click', closePlayer);
       header.appendChild(closeBtn);
 
-      // Player Container
       const playerContainer = document.createElement('div');
       playerContainer.className = 'play-imdb-player-container';
       const iframe = document.createElement('iframe');
       iframe.className = 'play-imdb-iframe';
       iframe.src = video_url;
-      // #7 — allow complet, pas de sandbox (provider incompatible)
       iframe.allow = 'autoplay; fullscreen; picture-in-picture; encrypted-media; clipboard-write';
       playerContainer.appendChild(iframe);
 
-      // Footer
       const footer = document.createElement('div');
       footer.className = 'play-imdb-overlay-footer';
       if ('documentPictureInPicture' in window) {
@@ -521,22 +504,16 @@
         pipBtn.addEventListener('click', async () => {
           try {
             const pipWindow = await window.documentPictureInPicture.requestWindow({ width: 800, height: 450 });
-
             const style = pipWindow.document.createElement('style');
             style.textContent = `
               body { margin: 0; padding: 0; background: #000; overflow: hidden; }
               iframe { width: 100vw; height: 100vh; border: none; display: block; }
             `;
             pipWindow.document.head.appendChild(style);
-
             pipWindow.document.body.appendChild(iframe);
-
             pipWindow.addEventListener('pagehide', () => {
-              if (playerContainer) {
-                playerContainer.appendChild(iframe);
-              }
+              if (playerContainer) playerContainer.appendChild(iframe);
             });
-
             overlayElement._pipWindow = pipWindow;
           } catch (e) {
             console.error('Failed to open PiP', e);
@@ -557,29 +534,25 @@
       overlayElement.appendChild(playerContainer);
       overlayElement.appendChild(footer);
 
-      // #11 — mémorise le focus précédent pour le restaurer à la fermeture
       overlayElement._previousActive = document.activeElement;
 
       document.body.appendChild(overlayElement);
       document.body.classList.add('play-imdb-no-scroll');
       document.documentElement.classList.add('play-imdb-player-open');
 
-      // Force reflow
       void overlayElement.offsetWidth;
       overlayElement.classList.add('play-imdb-active');
 
-      // Event Listeners
       overlayElement.addEventListener('click', (e) => {
         if (e.target === overlayElement) closePlayer();
       });
 
       document.addEventListener('keydown', handleKeyDown);
-      document.addEventListener('keydown', trapFocus); // #11
+      document.addEventListener('keydown', trapFocus);
 
       closeBtn.focus();
     } catch (err) {
       console.error('[Play IMDb] openPlayer failed:', err);
-      // Nettoyage en cas d'échec
       document.body.classList.remove('play-imdb-no-scroll');
       document.documentElement.classList.remove('play-imdb-player-open');
       document.removeEventListener('keydown', handleKeyDown);
@@ -602,9 +575,8 @@
     overlayElement.classList.remove('play-imdb-active');
     document.body.classList.remove('play-imdb-no-scroll');
     document.removeEventListener('keydown', handleKeyDown);
-    document.removeEventListener('keydown', trapFocus); // #11
+    document.removeEventListener('keydown', trapFocus);
 
-    // #11 — restaure le focus
     const prev = overlayElement._previousActive;
     if (prev && typeof prev.focus === 'function') {
       try { prev.focus(); } catch { /* ignore */ }
@@ -625,12 +597,9 @@
   }
 
   function handleKeyDown(e) {
-    if (e.key === 'Escape') {
-      closePlayer();
-    }
+    if (e.key === 'Escape') closePlayer();
   }
 
-  // #11 — Focus trap dans le modal
   function trapFocus(e) {
     if (e.key !== 'Tab' || !overlayElement) return;
     const f = [...overlayElement.querySelectorAll(
@@ -647,7 +616,6 @@
     }
   }
 
-  // Listen for messages from popup
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (request.action === 'open_player') {
       try {
@@ -669,7 +637,5 @@
     }
   });
 
-  // Run immediately!
   init();
-
 })();

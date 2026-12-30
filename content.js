@@ -460,12 +460,12 @@
       const season = info.season;
       const episode = info.episode;
 
-      // Format attendu par le proxy : /embed/tv/{id}/{season}/{episode}
-      // Pas de autonext=1 ici, sinon le proxy force l'épisode 1.
       if (season != null && episode != null) {
-        return `${BASE_URL}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(season)}/${encodeURIComponent(episode)}`;
+        // Double encodage : chemin + query string.
+        // Le proxy transmet la query string au backend (stellarconductornexus)
+        // qui utilise s/e pour cibler l'épisode.
+        return `${BASE_URL}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(season)}/${encodeURIComponent(episode)}?s=${encodeURIComponent(season)}&e=${encodeURIComponent(episode)}`;
       }
-      // Si on n'a pas les numéros, ouvrir la page série
       return `${BASE_URL}/tv/${encodeURIComponent(tvId)}`;
     }
 

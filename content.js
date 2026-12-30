@@ -250,6 +250,7 @@
 
       document.body.appendChild(overlayElement);
       document.body.classList.add('play-imdb-no-scroll');
+      document.documentElement.classList.add('play-imdb-player-open');
 
       // Force reflow
       void overlayElement.offsetWidth;
@@ -268,6 +269,7 @@
       console.error('[Play IMDb] openPlayer failed:', err);
       // Nettoyage en cas d'échec
       document.body.classList.remove('play-imdb-no-scroll');
+      document.documentElement.classList.remove('play-imdb-player-open');
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('keydown', trapFocus);
       if (overlayElement) {
@@ -300,6 +302,7 @@
       if (overlayToken === myToken && overlayElement) {
         overlayElement.remove();
         overlayElement = null;
+        document.documentElement.classList.remove('play-imdb-player-open');
       }
     }, 250);
   }

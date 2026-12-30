@@ -93,13 +93,25 @@
   align-items: center;
   justify-content: center;
   /* No backdrop-filter here: blurring the full-screen backdrop above the
-     video iframe forces the GPU compositor to re-blur every video frame,
-     which saturates the GPU and makes the player UI (e.g. subtitle menu)
-     laggy. A semi-opaque solid background gives the same look for free. */
-  background-color: rgba(0, 0, 0, 0.92);
+     video iframe forces the compositor to re-blur every video frame, which
+     saturates it and makes the player UI (e.g. subtitle menu) laggy.
+     The page behind is hidden while the player is open (see
+     html.play-imdb-player-open below), so a plain opaque background is enough. */
+  background-color: #000;
   opacity: 0;
   visibility: hidden;
   transition: opacity 0.25s ease, visibility 0.25s ease;
+}
+
+/* While the player is open, take the underlying IMDb page off screen and out
+   of the rendering pipeline entirely: its animations, carousels and autoplay
+   videos no longer trigger repaints/compositing work behind the overlay. */
+html.play-imdb-player-open,
+html.play-imdb-player-open body {
+  background: #000 !important;
+}
+html.play-imdb-player-open body > :not(.play-imdb-overlay) {
+  display: none !important;
 }
 
 .play-imdb-overlay.play-imdb-active {
@@ -150,12 +162,6 @@
   overflow: hidden;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
   border: 1px solid rgba(255, 255, 255, 0.05);
-  transform: scale(0.95);
-  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
-}
-
-.play-imdb-overlay.play-imdb-active .play-imdb-player-container {
-  transform: scale(1);
 }
 
 .play-imdb-iframe {

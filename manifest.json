@@ -31,7 +31,8 @@
     },
     {
       "matches": [
-        "*://*.garageband.rocks/*"
+        "*://*.garageband.rocks/*",
+        "*://*.stellarconductornexus.com/*"
       ],
       "all_frames": true,
       "js": [

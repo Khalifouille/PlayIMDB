@@ -1,6 +1,37 @@
 document.addEventListener('DOMContentLoaded', () => {
   let currentMovie = null;
 
+  function safeImageUrl(url) {
+    if (typeof url !== 'string' || !url.trim()) return '';
+    try {
+      const parsed = new URL(url.trim(), location.href);
+      return (parsed.protocol === 'https:' || parsed.protocol === 'http:') ? parsed.href : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function compareVersions(a, b) {
+    const parse = (value) => String(value || '')
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((part) => {
+        const n = parseInt(part, 10);
+        return Number.isFinite(n) ? n : 0;
+      });
+    const left = parse(a);
+    const right = parse(b);
+    const length = Math.max(left.length, right.length);
+    for (let i = 0; i < length; i++) {
+      const x = left[i] || 0;
+      const y = right[i] || 0;
+      if (x !== y) return x > y ? 1 : -1;
+    }
+    return 0;
+  }
+
   /* ─── View Routing ─────────────────────────────────────── */
   const mainView = document.getElementById('mainView');
   const aboutView = document.getElementById('aboutView');
@@ -89,27 +120,38 @@ document.addEventListener('DOMContentLoaded', () => {
     const card = document.createElement('div');
     card.className = 'wl-card';
     card.dataset.id = movie.imdbId;
-    card.innerHTML = `
-      <div class="wl-poster" style="background-image:url('${movie.posterSrc || ''}')"></div>
-      <div class="wl-details">
-        <span class="wl-title">${movie.title || 'Unknown'}</span>
-        <span class="wl-meta">${movie.meta || 'Details unavailable'}</span>
-      </div>
-      <div class="wl-btns">
-        <button class="wl-play" title="Play">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-        </button>
-        <button class="wl-remove" title="Remove">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
-        </button>
-      </div>
-    `;
 
-    card.querySelector('.wl-play').addEventListener('click', () => {
-      chrome.tabs.create({ url: `https://www.imdb.com/title/${movie.imdbId}/?play=1` });
+    const poster = document.createElement('div');
+    poster.className = 'wl-poster';
+    const posterUrl = safeImageUrl(movie.posterSrc);
+    if (posterUrl) poster.style.backgroundImage = `url(${JSON.stringify(posterUrl)})`;
+
+    const details = document.createElement('div');
+    details.className = 'wl-details';
+    const title = document.createElement('span');
+    title.className = 'wl-title';
+    title.textContent = movie.title || 'Unknown';
+    const meta = document.createElement('span');
+    meta.className = 'wl-meta';
+    meta.textContent = movie.meta || 'Details unavailable';
+    details.append(title, meta);
+
+    const buttons = document.createElement('div');
+    buttons.className = 'wl-btns';
+
+    const playBtn = document.createElement('button');
+    playBtn.className = 'wl-play';
+    playBtn.title = 'Play';
+    playBtn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>';
+    playBtn.addEventListener('click', () => {
+      chrome.tabs.create({ url: `https://www.imdb.com/title/${encodeURIComponent(movie.imdbId)}/?play=1` });
     });
 
-    card.querySelector('.wl-remove').addEventListener('click', () => {
+    const removeBtn = document.createElement('button');
+    removeBtn.className = 'wl-remove';
+    removeBtn.title = 'Remove';
+    removeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>';
+    removeBtn.addEventListener('click', () => {
       card.classList.add('removing');
       getWatchlist(list => {
         setWatchlist(list.filter(m => m.imdbId !== movie.imdbId), () => {
@@ -122,6 +164,8 @@ document.addEventListener('DOMContentLoaded', () => {
       }, 200);
     });
 
+    buttons.append(playBtn, removeBtn);
+    card.append(poster, details, buttons);
     return card;
   }
 
@@ -186,7 +230,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const latestTag = data.tag_name.replace(/^v/, '');
         
         // Compare semantic version (e.g., "1.0.1" > "1.0.0")
-        if (latestTag > currentVersion) {
+        if (compareVersions(latestTag, currentVersion) > 0) {
           btnCheckUpdates.innerHTML = `Update Available (v${latestTag})`;
           btnCheckUpdates.style.color = 'var(--accent)';
           btnCheckUpdates.style.borderColor = 'var(--accent)';
@@ -224,7 +268,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (info.posterSrc) {
       const p = document.getElementById('moviePoster');
-      p.style.backgroundImage = `url(${info.posterSrc})`;
+      const posterUrl = safeImageUrl(info.posterSrc);
+      p.style.backgroundImage = posterUrl ? `url(${JSON.stringify(posterUrl)})` : '';
       p.innerHTML = '';
     }
 
@@ -236,7 +281,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let videoUrl = `https://proxy.garageband.rocks/embed/movie/${info.imdbId}`;
     if (info.media_type === 'video.tv_show' || info.media_type === 'video.episode') {
-      videoUrl = `https://proxy.garageband.rocks/embed/tv/${info.imdbId}?autonext=1`;
+      const tvId = info.seriesId || info.imdbId;
+      videoUrl = `https://proxy.garageband.rocks/embed/tv/${tvId}?autonext=1`;
+      if (info.media_type === 'video.episode' && info.season != null && info.episode != null) {
+        videoUrl += `&season=${encodeURIComponent(info.season)}&episode=${encodeURIComponent(info.episode)}`;
+      }
     }
 
     // Clone to strip old listeners

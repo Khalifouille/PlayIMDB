@@ -14,6 +14,9 @@
   let currentImdbId = null;
   let rafId = null;
   let lastSavedImdbId = null; // #5 — évite les écritures storage redondantes
+  let buttonContainer = null; // conteneur h1 sur lequel la classe de grille a été posée
+
+  const PRIMARY_LD_TYPES = ['Movie', 'TVSeries', 'TVMiniSeries', 'TVEpisode', 'TVMovie', 'TVSpecial', 'VideoGame', 'TVSeason'];
 
   function init() {
     chrome.storage.local.get({ enableExtension: true }, (settings) => {
@@ -39,88 +42,259 @@
       return;
     }
 
-    const info = getImdbInfo();
-    const newId = info ? info.imdb_id : null;
+    const newId = getImdbIdFromUrl();
 
     // #1 — détecte changement de page (SPA) OU h1 réinjecté par React
     if (newId !== currentImdbId) {
       currentImdbId = newId;
+      // Changement de route : on ferme le player immédiatement (sans animation)
+      // pour qu'il ne reste pas au-dessus de la nouvelle page.
+      if (overlayElement) closePlayer(true);
       removeButton();
+      if (newId) {
+        const info = getImdbInfo();
+        if (info) injectButton(info);
+      }
+    } else if (newId && !document.querySelector('.play-imdb-btn-wrapper')) {
+      const info = getImdbInfo();
       if (info) injectButton(info);
-    } else if (info && !document.querySelector('.play-imdb-btn-wrapper')) {
-      injectButton(info);
     }
 
     // #2 — play=1 robuste via URLSearchParams
     const wantsPlay = new URLSearchParams(location.search).get('play') === '1';
-    if (wantsPlay && !hasAutoPlayed && info) {
-      hasAutoPlayed = true;
-      openPlayer(info);
+    if (wantsPlay && !hasAutoPlayed && newId) {
+      const info = getImdbInfo();
+      if (info) {
+        hasAutoPlayed = true;
+        openPlayer(info);
+        // Retire play=1 de l'URL : un refresh ne rouvrira pas le player.
+        try {
+          const cleanUrl = new URL(location.href);
+          cleanUrl.searchParams.delete('play');
+          history.replaceState(history.state, '', cleanUrl.toString());
+        } catch { /* ignore */ }
+      }
     } else if (!wantsPlay) {
       hasAutoPlayed = false;
     }
   }
 
-  function getImdbInfo() {
+  function getImdbIdFromUrl() {
     const segments = window.location.pathname.split('/').filter(Boolean);
     const titleIndex = segments.indexOf('title');
-    if (titleIndex === -1 || !segments[titleIndex + 1] || !segments[titleIndex + 1].startsWith('tt')) {
-      return null;
-    }
-    const imdb_id = segments[titleIndex + 1].split('?')[0];
+    if (titleIndex === -1) return null;
+    const segment = segments[titleIndex + 1];
+    if (!segment || !/^tt\d+$/.test(segment)) return null;
+    return segment;
+  }
 
-    let media_type = 'movie'; // default to movie
-    const ogTypeElement = document.querySelector('meta[property="og:type"]');
-    if (ogTypeElement && ogTypeElement.content) {
-      media_type = ogTypeElement.content;
-    } else if (document.body && /TV Series|Série télévisée|Série TV|TV Mini Series|Mini-série/i.test(document.body.innerText)) {
-      media_type = 'video.tv_show';
+  function readJsonLdEntities() {
+    const entities = [];
+    const add = (value) => {
+      if (!value || typeof value !== 'object') return;
+      if (Array.isArray(value)) {
+        value.forEach(add);
+        return;
+      }
+      entities.push(value);
+      if (Array.isArray(value['@graph'])) value['@graph'].forEach(add);
+    };
+    document.querySelectorAll('script[type="application/ld+json"]').forEach((script) => {
+      const raw = (script.textContent || '').trim();
+      if (!raw) return;
+      try {
+        add(JSON.parse(raw));
+      } catch { /* JSON-LD invalide : ignoré */ }
+    });
+    return entities;
+  }
+
+  function ldTypes(entity) {
+    const type = entity && entity['@type'];
+    if (Array.isArray(type)) return type;
+    return type ? [type] : [];
+  }
+
+  function findTitleEntity() {
+    const entities = readJsonLdEntities();
+    return entities.find((entity) => ldTypes(entity).some((type) => PRIMARY_LD_TYPES.includes(type))) || null;
+  }
+
+  function extractImdbIdFromUrl(url) {
+    const match = /\/title\/(tt\d+)/.exec(String(url || ''));
+    return match ? match[1] : null;
+  }
+
+  function extractEpisodeContext(entity) {
+    const context = {};
+    if (!entity) return context;
+    const isEpisode = ldTypes(entity).includes('TVEpisode') || !!entity.partOfSeries;
+    if (!isEpisode) return context;
+
+    let series = entity.partOfSeries;
+    if (Array.isArray(series)) series = series[0];
+    if (typeof series === 'string') {
+      const seriesId = extractImdbIdFromUrl(series);
+      if (seriesId) context.seriesId = seriesId;
+    } else if (series && typeof series === 'object') {
+      const seriesId = extractImdbIdFromUrl(series.url) || extractImdbIdFromUrl(series['@id']);
+      if (seriesId) context.seriesId = seriesId;
+      if (typeof series.name === 'string' && series.name.trim()) context.seriesTitle = series.name.trim();
     }
 
-    return { imdb_id, media_type };
+    const season = entity.partOfSeason;
+    const seasonNumber = season && typeof season === 'object' ? Number(season.seasonNumber) : NaN;
+    if (Number.isFinite(seasonNumber)) context.season = seasonNumber;
+    const episodeNumber = Number(entity.episodeNumber);
+    if (Number.isFinite(episodeNumber)) context.episode = episodeNumber;
+
+    return context;
+  }
+
+  function resolveMediaType(entity) {
+    const types = ldTypes(entity);
+    if (types.some((type) => type === 'TVSeries' || type === 'TVMiniSeries' || type === 'TVSeason')) return 'video.tv_show';
+    if (types.includes('TVEpisode')) return 'video.episode';
+    if (types.some((type) => type === 'Movie' || type === 'TVMovie' || type === 'TVSpecial' || type === 'VideoGame')) return 'video.movie';
+
+    // Fallback : meta og:type (plus de lecture coûteuse de body.innerText)
+    const ogType = document.querySelector('meta[property="og:type"]');
+    if (ogType && ogType.content) {
+      const value = ogType.content.trim();
+      if (/tv_show|tv_miniseries/i.test(value)) return 'video.tv_show';
+      if (/episode/i.test(value)) return 'video.episode';
+      return value;
+    }
+    return 'movie';
+  }
+
+  function getImdbInfo() {
+    const imdb_id = getImdbIdFromUrl();
+    if (!imdb_id) return null;
+    const entity = findTitleEntity();
+    return {
+      imdb_id,
+      media_type: resolveMediaType(entity),
+      ...extractEpisodeContext(entity)
+    };
   }
 
   function removeButton() {
+    if (buttonContainer) {
+      buttonContainer.classList.remove('play-imdb-title-grid');
+      buttonContainer = null;
+    }
     const btn = document.querySelector('.play-imdb-btn-wrapper');
     if (btn) btn.remove();
   }
 
+  function formatIsoDuration(value) {
+    if (!value) return '';
+    const match = /^P(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?|(\d+)D)$/i.exec(String(value).trim());
+    if (!match) return '';
+    const hours = Number(match[1] || 0) + Number(match[4] || 0) * 24;
+    const minutes = Number(match[2] || 0);
+    if (!hours && !minutes) return '';
+    if (hours) return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
+    return `${minutes}m`;
+  }
+
+  function getGenreList(entity) {
+    if (!entity || entity.genre == null) return [];
+    const raw = Array.isArray(entity.genre) ? entity.genre : [entity.genre];
+    return raw
+      .flatMap((item) => String(item).split(','))
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+
+  function getPosterUrl(entity) {
+    const image = entity && entity.image;
+    if (typeof image === 'string' && image.trim()) return image.trim();
+    if (image && typeof image === 'object') {
+      if (typeof image.url === 'string' && image.url.trim()) return image.url.trim();
+      if (Array.isArray(image.url) && typeof image.url[0] === 'string') return image.url[0];
+      if (typeof image.contentUrl === 'string' && image.contentUrl.trim()) return image.contentUrl.trim();
+    }
+    const posterImg = document.querySelector('.ipc-poster img');
+    return posterImg ? posterImg.src : null;
+  }
+
+  function pad2(value) {
+    return String(value).padStart(2, '0');
+  }
+
   function scrapeMovieDetails(info) {
+    const entity = findTitleEntity();
     const h1 = document.querySelector('h1');
-    if (!h1) return null;
-    const titleText = h1.innerText;
-    const ratingSpan = document.querySelector('[data-testid="hero-rating-bar__aggregate-rating__score"] span');
-    const rating = ratingSpan ? ratingSpan.innerText.replace(/\/10$/, '') : 'N/A';
+    if (!entity && !h1) return null;
+
+    let titleText = entity && typeof entity.name === 'string' ? entity.name.trim() : '';
+    if (!titleText && h1) titleText = h1.innerText.trim();
+    if (!titleText) titleText = 'Unknown';
+
+    let rating = 'N/A';
+    const aggregateRating = entity && entity.aggregateRating;
+    if (aggregateRating && aggregateRating.ratingValue != null) {
+      rating = String(aggregateRating.ratingValue).replace(/\/10$/, '');
+    } else {
+      const ratingSpan = document.querySelector('[data-testid="hero-rating-bar__aggregate-rating__score"] span');
+      if (ratingSpan) rating = ratingSpan.innerText.replace(/\/10$/, '');
+    }
+
     let runtime = '';
-    const inlineLists = document.querySelectorAll('ul.ipc-inline-list');
-    for (const ul of inlineLists) {
-      const texts = [...ul.children].map(li => li.innerText.trim());
-      const rt = texts.find(t => t.match(/^\d+h( \d+m)?$|^\d+m$/));
-      if (rt) {
-        runtime = rt;
-        break;
+    const isoDuration = entity && (entity.duration || (entity.partOfSeries && entity.partOfSeries.duration));
+    runtime = formatIsoDuration(isoDuration);
+    if (!runtime) {
+      for (const ul of document.querySelectorAll('ul.ipc-inline-list')) {
+        const texts = [...ul.children].map((li) => li.innerText.trim());
+        const found = texts.find((text) => /^\d+h( \d+m)?$|^\d+m$/.test(text));
+        if (found) {
+          runtime = found;
+          break;
+        }
       }
     }
-    let genre = '';
-    const genreContainer = document.querySelector('[data-testid="genres"]') || document.querySelector('[data-testid="interests"]');
-    if (genreContainer) {
-      genre = genreContainer.querySelector('.ipc-chip__text')?.innerText || '';
-    }
+
+    const genres = getGenreList(entity);
+    let genre = genres[0] || '';
     if (!genre) {
-      const genreLinks = [...document.querySelectorAll('a[href*="genres="]')].map(el => el.innerText.trim()).filter(Boolean);
-      if (genreLinks.length > 0) genre = genreLinks[0];
+      const genreContainer = document.querySelector('[data-testid="genres"]') || document.querySelector('[data-testid="interests"]');
+      if (genreContainer) {
+        genre = genreContainer.querySelector('.ipc-chip__text')?.innerText || '';
+      }
+      if (!genre) {
+        const genreLinks = [...document.querySelectorAll('a[href*="genres="]')].map((el) => el.innerText.trim()).filter(Boolean);
+        if (genreLinks.length > 0) genre = genreLinks[0];
+      }
     }
-    let metaText = [runtime, genre].filter(Boolean).join(' • ');
+
+    const context = extractEpisodeContext(entity);
+    const season = info.season != null ? info.season : context.season;
+    const episode = info.episode != null ? info.episode : context.episode;
+    const episodeCode = season != null && episode != null ? `S${pad2(season)}E${pad2(episode)}` : '';
+
+    let metaText = [episodeCode, runtime, genre].filter(Boolean).join(' • ');
     if (!metaText) metaText = 'Details unavailable';
-    const posterImg = document.querySelector('.ipc-poster img');
-    const posterSrc = posterImg ? posterImg.src : null;
+    const posterSrc = getPosterUrl(entity);
+    const yearMatch = entity && typeof entity.datePublished === 'string' ? /^(\d{4})/.exec(entity.datePublished) : null;
+
     return {
       title: titleText,
       rating: rating,
       meta: metaText,
       imdbId: info.imdb_id,
       posterSrc: posterSrc,
-      media_type: info.media_type
+      media_type: info.media_type,
+      year: yearMatch ? Number(yearMatch[1]) : null,
+      genres: genres,
+      contentRating: entity && typeof entity.contentRating === 'string' ? entity.contentRating : '',
+      description: entity && typeof entity.description === 'string' ? entity.description : '',
+      // Contexte série/épisode (TVEpisode)
+      season: season != null ? season : null,
+      episode: episode != null ? episode : null,
+      seriesId: info.seriesId || context.seriesId || null,
+      seriesTitle: info.seriesTitle || context.seriesTitle || null
     };
   }
 
@@ -131,6 +305,7 @@
     const targetContainer = h1.parentElement;
     if (!targetContainer) return;
     targetContainer.classList.add('play-imdb-title-grid');
+    buttonContainer = targetContainer;
 
     // #5 — n'écrit dans storage que si l'ID a changé
     const movieData = scrapeMovieDetails(info);
@@ -149,7 +324,9 @@
 
     btn.addEventListener('click', (e) => {
       e.preventDefault();
-      openPlayer(info);
+      // Re-lit les métadonnées au clic : le JSON-LD peut avoir été injecté
+      // après le premier rendu de la page.
+      openPlayer(getImdbInfo() || info);
     });
 
     wrapper.appendChild(btn);
@@ -160,7 +337,13 @@
     if (info.customUrl) return info.customUrl;
     let video_url = `${BASE_URL}/movie/${info.imdb_id}`;
     if (info.media_type === 'video.tv_show' || info.media_type === 'video.episode') {
-      video_url = `${BASE_URL}/tv/${info.imdb_id}?autonext=1`;
+      // Pour un épisode, le provider attend l'ID de la série + la saison et
+      // l'épisode en query string (et non l'ID IMDb de l'épisode).
+      const tvId = info.seriesId || info.imdb_id;
+      video_url = `${BASE_URL}/tv/${tvId}?autonext=1`;
+      if (info.media_type === 'video.episode' && info.season != null && info.episode != null) {
+        video_url += `&season=${encodeURIComponent(info.season)}&episode=${encodeURIComponent(info.episode)}`;
+      }
     }
     return video_url;
   }
@@ -279,7 +462,7 @@
     }
   }
 
-  function closePlayer() {
+  function closePlayer(immediate) {
     if (!overlayElement) return;
     const myToken = overlayToken;
 
@@ -298,13 +481,18 @@
       try { prev.focus(); } catch { /* ignore */ }
     }
 
-    setTimeout(() => {
+    const removeOverlay = () => {
       if (overlayToken === myToken && overlayElement) {
         overlayElement.remove();
         overlayElement = null;
         document.documentElement.classList.remove('play-imdb-player-open');
       }
-    }, 250);
+    };
+    if (immediate) {
+      removeOverlay();
+    } else {
+      setTimeout(removeOverlay, 250);
+    }
   }
 
   function handleKeyDown(e) {
@@ -335,8 +523,9 @@
     if (request.action === 'open_player') {
       try {
         const u = new URL(request.url);
+        const host = u.hostname.toLowerCase();
         if (!['https:', 'http:'].includes(u.protocol) ||
-            !u.hostname.endsWith('garageband.rocks')) {
+            !(host === 'garageband.rocks' || host.endsWith('.garageband.rocks'))) {
           sendResponse({ error: 'invalid_url' });
           return;
         }

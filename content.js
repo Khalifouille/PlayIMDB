@@ -1,6 +1,7 @@
 (function () {
   const BASE_URL = 'https://proxy.garageband.rocks/embed';
 
+  // SVG Icons
   const playIcon = `<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>`;
   const closeIcon = `<svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>`;
   const newTabIcon = `<svg viewBox="0 0 24 24"><path d="M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/></svg>`;
@@ -81,7 +82,6 @@
     return segment;
   }
 
-  // Détecte une page liste d'épisodes (ex. /title/tt0903747/episodes/)
   function isEpisodesListPage() {
     return /\/episodes(\/|$)/.test(window.location.pathname);
   }
@@ -118,8 +118,6 @@
     const candidates = entities.filter((entity) => ldTypes(entity).some((type) => PRIMARY_LD_TYPES.includes(type)));
     if (!candidates.length) return null;
 
-    // Sur une page d'épisode, on privilégie TVEpisode.
-    // Mais sur une page /episodes/ (liste), on est sur la série : on préfère TVSeries.
     if (!isEpisodesListPage()) {
       const episode = candidates.find((entity) => ldTypes(entity).includes('TVEpisode'));
       if (episode) return episode;
@@ -172,87 +170,82 @@
     return context;
   }
 
-  // Fallback DOM — ne s'applique pas aux pages /episodes/ (liste) ni aux
-  // pages série. Corrige le crash .trim() en sécurisant textContent.
+  // Fallback DOM robuste : extrait l'ID de la série parente ET SxxExx,
+  // y compris sur les pages /title/tt.../?ref_=ttep_ep_4 où le JSON-LD
+  // ne contient pas toujours seasonNumber/episodeNumber.
   function extractEpisodeContextFromDom(currentId) {
     if (isEpisodesListPage()) return {};
     const context = {};
+
+    // 1. ID de la série parente via fil d'Ariane / hero series link
     const linkSelectors = [
       'a[data-testid="hero-title-block__series-link"]',
       '[data-testid="hero-title-block__series-link"] a',
       'a[data-testid="breadcrumb-link"]',
       'nav[data-testid="breadcrumb"] a[href*="/title/tt"]',
-      '[data-testid="breadcrumb"] a[href*="/title/tt"]'
+      '[data-testid="breadcrumb"] a[href*="/title/tt"]',
+      'a[href*="/title/tt"]'
     ];
     let seriesLink = null;
-    let explicitSeriesLink = false;
     for (const selector of linkSelectors) {
-      const link = document.querySelector(selector);
-      if (!link) continue;
-      const id = extractImdbIdFromUrl(link.getAttribute('href') || link.href);
-      if (id && id !== currentId) {
-        seriesLink = link;
-        explicitSeriesLink = true;
-        context.seriesId = id;
-        break;
-      }
-    }
-    if (!seriesLink) {
-      const h1 = document.querySelector('h1');
-      const scope = h1 && (
-        h1.closest('[data-testid="hero-title-block"], section') ||
-        (h1.parentElement && h1.parentElement.parentElement)
-      );
-      if (scope) {
-        for (const link of scope.querySelectorAll('a[href*="/title/tt"]')) {
-          const id = extractImdbIdFromUrl(link.getAttribute('href') || link.href);
+      const links = document.querySelectorAll(selector);
+      for (const link of links) {
+        const id = extractImdbIdFromUrl(link.getAttribute('href') || link.href);
+        if (id && id !== currentId) {
           const text = (link.textContent || '').trim();
-          if (id && id !== currentId && text.length > 0 && text.length < 80) {
+          if (text.length > 0 && text.length < 100) {
             seriesLink = link;
             context.seriesId = id;
+            context.seriesTitle = text;
             break;
           }
         }
       }
+      if (seriesLink) break;
     }
-    if (!seriesLink) return {};
 
-    const seriesTitle = (seriesLink.textContent || '').trim();
-    if (seriesTitle) context.seriesTitle = seriesTitle;
-
+    // 2. Numéro d'épisode depuis l'URL : ?ref_=ttep_ep_4
     let season = null;
     let episode = null;
-    const episodePattern = /^S(\d+)\s*[.\-x]\s*E(\d+)$/i;
-    const candidates = document.querySelectorAll(
-      '[data-testid="hero-title-block__metadata"], [data-testid="hero-title-block__metadata"] *, a, ul.ipc-inline-list li'
-    );
-    for (const el of candidates) {
-      const text = (el.textContent || '').trim();
-      if (!text || text.length > 40) continue;
-      const match = episodePattern.exec(text);
-      if (match) {
-        season = Number(match[1]);
-        episode = Number(match[2]);
-        break;
-      }
-    }
-    if (season == null || episode == null) {
-      for (const el of candidates) {
+    const urlMatch = /(?:^|[?&_])ep_(\d+)/.exec(window.location.search);
+    if (urlMatch) episode = Number(urlMatch[1]);
+
+    // 3. SxxExx depuis les textes de la page
+    const searchSelectors = [
+      '[data-testid="hero-title-block__metadata"]',
+      '[data-testid="hero-title-block__metadata"] *',
+      '[data-testid="breadcrumb"]',
+      '[data-testid="breadcrumb"] *',
+      'h1',
+      'title'
+    ];
+    const episodePatterns = [
+      /^S(\d+)\s*[.\-x]\s*E(\d+)$/i,
+      /S(\d+)\s*[.\-x]\s*E(\d+)/i,
+      /(?:Season|Saison)\s*(\d+)\D{1,20}(?:Episode|Épisode|Ep)\s*(\d+)/i
+    ];
+
+    for (const selector of searchSelectors) {
+      if (season != null && episode != null) break;
+      const els = document.querySelectorAll(selector);
+      for (const el of els) {
         const text = (el.textContent || '').trim();
-        if (!text || text.length > 160) continue;
-        const match = /(?:Season|Saison)\s*(\d+)\D{1,20}(?:Episode|Épisode|Ep)\s*(\d+)/i.exec(text);
-        if (match) {
-          season = Number(match[1]);
-          episode = Number(match[2]);
-          break;
+        if (!text || text.length > 200) continue;
+        for (const pattern of episodePatterns) {
+          const match = pattern.exec(text);
+          if (match) {
+            season = Number(match[1]);
+            episode = Number(match[2]);
+            break;
+          }
         }
+        if (season != null && episode != null) break;
       }
     }
-    if (season != null && episode != null && Number.isFinite(season) && Number.isFinite(episode)) {
-      context.season = season;
-      context.episode = episode;
-    }
-    if (!explicitSeriesLink && season == null) return {};
+
+    if (season != null && Number.isFinite(season)) context.season = season;
+    if (episode != null && Number.isFinite(episode)) context.episode = episode;
+
     return context;
   }
 
@@ -276,7 +269,6 @@
     const imdb_id = getImdbIdFromUrl();
     if (!imdb_id) return null;
 
-    // Page liste d'épisodes : on traite comme une page série.
     if (isEpisodesListPage()) {
       return { imdb_id, media_type: 'video.tv_show' };
     }
@@ -285,6 +277,7 @@
     let media_type = resolveMediaType(entity);
     let context = extractEpisodeContext(entity);
 
+    // Complète avec le DOM si le JSON-LD n'a pas tout
     if (media_type !== 'video.tv_show' &&
         (!context.seriesId || context.season == null || context.episode == null)) {
       const domContext = extractEpisodeContextFromDom(imdb_id);
@@ -464,11 +457,16 @@
 
     if (info.media_type === 'video.episode') {
       const tvId = info.seriesId || info.imdb_id;
-      const hasSE = info.season != null && info.episode != null;
-      if (hasSE) {
-        return `${BASE_URL}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(info.season)}/${encodeURIComponent(info.episode)}?autonext=1`;
+      const season = info.season;
+      const episode = info.episode;
+
+      // Format attendu par le proxy : /embed/tv/{id}/{season}/{episode}
+      // Pas de autonext=1 ici, sinon le proxy force l'épisode 1.
+      if (season != null && episode != null) {
+        return `${BASE_URL}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(season)}/${encodeURIComponent(episode)}`;
       }
-      return `${BASE_URL}/tv/${encodeURIComponent(tvId)}?autonext=1`;
+      // Si on n'a pas les numéros, ouvrir la page série
+      return `${BASE_URL}/tv/${encodeURIComponent(tvId)}`;
     }
 
     if (info.media_type === 'video.tv_show') {
@@ -480,6 +478,7 @@
 
   function openPlayer(info) {
     if (overlayElement) return;
+    if (!document.body) return;
     overlayToken++;
 
     try {

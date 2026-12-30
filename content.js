@@ -170,14 +170,10 @@
     return context;
   }
 
-  // Fallback DOM robuste : extrait l'ID de la série parente ET SxxExx,
-  // y compris sur les pages /title/tt.../?ref_=ttep_ep_4 où le JSON-LD
-  // ne contient pas toujours seasonNumber/episodeNumber.
   function extractEpisodeContextFromDom(currentId) {
     if (isEpisodesListPage()) return {};
     const context = {};
 
-    // 1. ID de la série parente via fil d'Ariane / hero series link
     const linkSelectors = [
       'a[data-testid="hero-title-block__series-link"]',
       '[data-testid="hero-title-block__series-link"] a',
@@ -204,13 +200,11 @@
       if (seriesLink) break;
     }
 
-    // 2. Numéro d'épisode depuis l'URL : ?ref_=ttep_ep_4
     let season = null;
     let episode = null;
     const urlMatch = /(?:^|[?&_])ep_(\d+)/.exec(window.location.search);
     if (urlMatch) episode = Number(urlMatch[1]);
 
-    // 3. SxxExx depuis les textes de la page
     const searchSelectors = [
       '[data-testid="hero-title-block__metadata"]',
       '[data-testid="hero-title-block__metadata"] *',
@@ -277,7 +271,6 @@
     let media_type = resolveMediaType(entity);
     let context = extractEpisodeContext(entity);
 
-    // Complète avec le DOM si le JSON-LD n'a pas tout
     if (media_type !== 'video.tv_show' &&
         (!context.seriesId || context.season == null || context.episode == null)) {
       const domContext = extractEpisodeContextFromDom(imdb_id);
@@ -461,10 +454,7 @@
       const episode = info.episode;
 
       if (season != null && episode != null) {
-        // Double encodage : chemin + query string.
-        // Le proxy transmet la query string au backend (stellarconductornexus)
-        // qui utilise s/e pour cibler l'épisode.
-        return `${BASE_URL}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(season)}/${encodeURIComponent(episode)}?s=${encodeURIComponent(season)}&e=${encodeURIComponent(episode)}`;
+        return `${BASE_URL}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(season)}/${encodeURIComponent(episode)}?season=${encodeURIComponent(season)}&episode=${encodeURIComponent(episode)}`;
       }
       return `${BASE_URL}/tv/${encodeURIComponent(tvId)}`;
     }

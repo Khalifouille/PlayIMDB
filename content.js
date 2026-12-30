@@ -117,7 +117,22 @@
 
   function findTitleEntity() {
     const entities = readJsonLdEntities();
-    return entities.find((entity) => ldTypes(entity).some((type) => PRIMARY_LD_TYPES.includes(type))) || null;
+    const candidates = entities.filter((entity) => ldTypes(entity).some((type) => PRIMARY_LD_TYPES.includes(type)));
+    if (!candidates.length) return null;
+
+    // 1. Entité dont l'URL/@id correspond à l'ID de la page courante
+    const pageId = getImdbIdFromUrl();
+    if (pageId) {
+      const exact = candidates.find((entity) =>
+        [entity.url, entity['@id']].some((value) => extractImdbIdFromUrl(value) === pageId)
+      );
+      if (exact) return exact;
+    }
+    // 2. Une page épisode peut contenir à la fois TVSeries et TVEpisode :
+    //    on privilégie toujours TVEpisode.
+    const episode = candidates.find((entity) => ldTypes(entity).includes('TVEpisode'));
+    if (episode) return episode;
+    return candidates[0];
   }
 
   function extractImdbIdFromUrl(url) {
@@ -151,6 +166,92 @@
     return context;
   }
 
+  // Fallback DOM si le JSON-LD de la page épisode ne contient qu'une entité
+  // TVSeries (sans partOfSeries / seasonNumber / episodeNumber).
+  function extractEpisodeContextFromDom(currentId) {
+    const context = {};
+    const linkSelectors = [
+      'a[data-testid="hero-title-block__series-link"]',
+      '[data-testid="hero-title-block__series-link"] a',
+      'a[data-testid="breadcrumb-link"]',
+      'nav[data-testid="breadcrumb"] a[href*="/title/tt"]',
+      '[data-testid="breadcrumb"] a[href*="/title/tt"]'
+    ];
+    let seriesLink = null;
+    let explicitSeriesLink = false;
+    for (const selector of linkSelectors) {
+      const link = document.querySelector(selector);
+      if (!link) continue;
+      const id = extractImdbIdFromUrl(link.getAttribute('href') || link.href);
+      if (id && id !== currentId) {
+        seriesLink = link;
+        explicitSeriesLink = true;
+        context.seriesId = id;
+        break;
+      }
+    }
+    if (!seriesLink) {
+      // Dernier recours : remonter depuis le h1 vers un lien de série proche.
+      const h1 = document.querySelector('h1');
+      const scope = h1 && (
+        h1.closest('[data-testid="hero-title-block"], section') ||
+        (h1.parentElement && h1.parentElement.parentElement)
+      );
+      if (scope) {
+        for (const link of scope.querySelectorAll('a[href*="/title/tt"]')) {
+          const id = extractImdbIdFromUrl(link.getAttribute('href') || link.href);
+          const text = (link.textContent || '').trim();
+          if (id && id !== currentId && text.length > 0 && text.length < 80) {
+            seriesLink = link;
+            context.seriesId = id;
+            break;
+          }
+        }
+      }
+    }
+    if (!seriesLink) return {};
+
+    const seriesTitle = (seriesLink.textContent || '').trim();
+    if (seriesTitle) context.seriesTitle = seriesTitle;
+
+    let season = null;
+    let episode = null;
+    const episodePattern = /^S(\d+)\s*[.\-x]\s*E(\d+)$/i;
+    const candidates = document.querySelectorAll(
+      '[data-testid="hero-title-block__metadata"], [data-testid="hero-title-block__metadata"] *, a, ul.ipc-inline-list li'
+    );
+    for (const el of candidates) {
+      const text = (el.textContent || '').trim();
+      if (!text || text.length > 40) continue;
+      const match = episodePattern.exec(text);
+      if (match) {
+        season = Number(match[1]);
+        episode = Number(match[2]);
+        break;
+      }
+    }
+    if (season == null || episode == null) {
+      for (const el of candidates) {
+        const text = (el.textContent || '').trim();
+        if (!text || text.length > 160) continue;
+        const match = /Season\s*(\d+)\D{1,20}Episode\s*(\d+)/i.exec(text);
+        if (match) {
+          season = Number(match[1]);
+          episode = Number(match[2]);
+          break;
+        }
+      }
+    }
+    if (season != null && episode != null && Number.isFinite(season) && Number.isFinite(episode)) {
+      context.season = season;
+      context.episode = episode;
+    }
+    // Un lien générique trouvé près du h1 ne suffit pas : sans motif SxxEyy,
+    // on risque de confondre une page série avec une page épisode.
+    if (!explicitSeriesLink && season == null) return {};
+    return context;
+  }
+
   function resolveMediaType(entity) {
     const types = ldTypes(entity);
     if (types.some((type) => type === 'TVSeries' || type === 'TVMiniSeries' || type === 'TVSeason')) return 'video.tv_show';
@@ -172,11 +273,20 @@
     const imdb_id = getImdbIdFromUrl();
     if (!imdb_id) return null;
     const entity = findTitleEntity();
-    return {
-      imdb_id,
-      media_type: resolveMediaType(entity),
-      ...extractEpisodeContext(entity)
-    };
+    let media_type = resolveMediaType(entity);
+    let context = extractEpisodeContext(entity);
+    // Si le JSON-LD est incomplet (TVEpisode sans partOfSeries, page avec
+    // seulement l'entité TVSeries, etc.), on complète avec le DOM.
+    if (media_type !== 'video.tv_show' &&
+        (!context.seriesId || context.season == null || context.episode == null)) {
+      const domContext = extractEpisodeContextFromDom(imdb_id);
+      if (domContext.seriesId) {
+        context = { ...domContext, ...context };
+        if (!context.seriesId) context.seriesId = domContext.seriesId;
+        if (media_type !== 'video.episode') media_type = 'video.episode';
+      }
+    }
+    return { imdb_id, media_type, ...context };
   }
 
   function removeButton() {
@@ -228,23 +338,42 @@
     const entity = findTitleEntity();
     const h1 = document.querySelector('h1');
     if (!entity && !h1) return null;
+    const entityIsEpisode = !!entity && ldTypes(entity).includes('TVEpisode');
+    const episodePageWithoutEpisodeEntity = info.media_type === 'video.episode' && !entityIsEpisode;
 
     let titleText = entity && typeof entity.name === 'string' ? entity.name.trim() : '';
+    if (episodePageWithoutEpisodeEntity && h1) {
+      const h1Title = h1.innerText.trim();
+      if (h1Title) titleText = h1Title;
+    }
     if (!titleText && h1) titleText = h1.innerText.trim();
     if (!titleText) titleText = 'Unknown';
 
     let rating = 'N/A';
     const aggregateRating = entity && entity.aggregateRating;
-    if (aggregateRating && aggregateRating.ratingValue != null) {
+    const ratingSpan = document.querySelector('[data-testid="hero-rating-bar__aggregate-rating__score"] span');
+    if (episodePageWithoutEpisodeEntity && ratingSpan) {
+      rating = ratingSpan.innerText.replace(/\/10$/, '');
+    } else if (aggregateRating && aggregateRating.ratingValue != null) {
       rating = String(aggregateRating.ratingValue).replace(/\/10$/, '');
-    } else {
-      const ratingSpan = document.querySelector('[data-testid="hero-rating-bar__aggregate-rating__score"] span');
-      if (ratingSpan) rating = ratingSpan.innerText.replace(/\/10$/, '');
+    } else if (ratingSpan) {
+      rating = ratingSpan.innerText.replace(/\/10$/, '');
     }
 
     let runtime = '';
     const isoDuration = entity && (entity.duration || (entity.partOfSeries && entity.partOfSeries.duration));
     runtime = formatIsoDuration(isoDuration);
+    if (episodePageWithoutEpisodeEntity || !runtime) {
+      const domRuntime = (() => {
+        for (const ul of document.querySelectorAll('ul.ipc-inline-list')) {
+          const texts = [...ul.children].map((li) => li.innerText.trim());
+          const found = texts.find((text) => /^\d+h( \d+m)?$|^\d+m$/.test(text));
+          if (found) return found;
+        }
+        return '';
+      })();
+      if (domRuntime) runtime = domRuntime;
+    }
     if (!runtime) {
       for (const ul of document.querySelectorAll('ul.ipc-inline-list')) {
         const texts = [...ul.children].map((li) => li.innerText.trim());

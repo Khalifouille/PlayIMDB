@@ -1,7 +1,6 @@
 (function () {
   const BASE_URL = 'https://proxy.garageband.rocks/embed';
 
-  // SVG Icons
   const playIcon = `<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>`;
   const closeIcon = `<svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>`;
   const newTabIcon = `<svg viewBox="0 0 24 24"><path d="M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/></svg>`;
@@ -82,6 +81,11 @@
     return segment;
   }
 
+  // Détecte une page liste d'épisodes (ex. /title/tt0903747/episodes/)
+  function isEpisodesListPage() {
+    return /\/episodes(\/|$)/.test(window.location.pathname);
+  }
+
   function readJsonLdEntities() {
     const entities = [];
     const add = (value) => {
@@ -114,14 +118,19 @@
     const candidates = entities.filter((entity) => ldTypes(entity).some((type) => PRIMARY_LD_TYPES.includes(type)));
     if (!candidates.length) return null;
 
-    // Sur une page d'épisode, le JSON-LD contient à la fois TVSeries (série
-    // parente) et TVEpisode (l'épisode affiché). On doit toujours privilégier
-    // TVEpisode, car c'est lui qui porte seasonNumber/episodeNumber.
-    const episode = candidates.find((entity) => ldTypes(entity).includes('TVEpisode'));
-    if (episode) return episode;
+    // Sur une page d'épisode, on privilégie TVEpisode.
+    // Mais sur une page /episodes/ (liste), on est sur la série : on préfère TVSeries.
+    if (!isEpisodesListPage()) {
+      const episode = candidates.find((entity) => ldTypes(entity).includes('TVEpisode'));
+      if (episode) return episode;
+    } else {
+      const series = candidates.find((entity) => {
+        const t = ldTypes(entity);
+        return t.includes('TVSeries') || t.includes('TVMiniSeries');
+      });
+      if (series) return series;
+    }
 
-    // Sinon (film ou page série), on cherche l'entité dont l'URL/@id correspond
-    // à l'ID de la page courante.
     const pageId = getImdbIdFromUrl();
     if (pageId) {
       const exact = candidates.find((entity) =>
@@ -163,9 +172,10 @@
     return context;
   }
 
-  // Fallback DOM si le JSON-LD de la page épisode ne contient qu'une entité
-  // TVSeries (sans partOfSeries / seasonNumber / episodeNumber).
+  // Fallback DOM — ne s'applique pas aux pages /episodes/ (liste) ni aux
+  // pages série. Corrige le crash .trim() en sécurisant textContent.
   function extractEpisodeContextFromDom(currentId) {
+    if (isEpisodesListPage()) return {};
     const context = {};
     const linkSelectors = [
       'a[data-testid="hero-title-block__series-link"]',
@@ -265,11 +275,16 @@
   function getImdbInfo() {
     const imdb_id = getImdbIdFromUrl();
     if (!imdb_id) return null;
+
+    // Page liste d'épisodes : on traite comme une page série.
+    if (isEpisodesListPage()) {
+      return { imdb_id, media_type: 'video.tv_show' };
+    }
+
     const entity = findTitleEntity();
     let media_type = resolveMediaType(entity);
     let context = extractEpisodeContext(entity);
 
-    // Complète avec le DOM si le JSON-LD n'a pas tout
     if (media_type !== 'video.tv_show' &&
         (!context.seriesId || context.season == null || context.episode == null)) {
       const domContext = extractEpisodeContextFromDom(imdb_id);
@@ -340,10 +355,10 @@
 
     let titleText = entity && typeof entity.name === 'string' ? entity.name.trim() : '';
     if (episodePageWithoutEpisodeEntity && h1) {
-      const h1Title = h1.innerText.trim();
+      const h1Title = (h1.innerText || '').trim();
       if (h1Title) titleText = h1Title;
     }
-    if (!titleText && h1) titleText = h1.innerText.trim();
+    if (!titleText && h1) titleText = (h1.innerText || '').trim();
     if (!titleText) titleText = 'Unknown';
 
     let rating = 'N/A';
@@ -362,7 +377,7 @@
     runtime = formatIsoDuration(isoDuration);
     if (episodePageWithoutEpisodeEntity || !runtime) {
       for (const ul of document.querySelectorAll('ul.ipc-inline-list')) {
-        const texts = [...ul.children].map((li) => li.innerText.trim());
+        const texts = [...ul.children].map((li) => (li.innerText || '').trim());
         const found = texts.find((text) => /^\d+h( \d+m)?$|^\d+m$/.test(text));
         if (found) {
           runtime = found;
@@ -379,7 +394,7 @@
         genre = genreContainer.querySelector('.ipc-chip__text')?.innerText || '';
       }
       if (!genre) {
-        const genreLinks = [...document.querySelectorAll('a[href*="genres="]')].map((el) => el.innerText.trim()).filter(Boolean);
+        const genreLinks = [...document.querySelectorAll('a[href*="genres="]')].map((el) => (el.innerText || '').trim()).filter(Boolean);
         if (genreLinks.length > 0) genre = genreLinks[0];
       }
     }
@@ -448,14 +463,11 @@
     if (info.customUrl) return info.customUrl;
 
     if (info.media_type === 'video.episode') {
-      // Le provider attend /embed/tv/{series_id}/{season}/{episode}
-      // (et non l'ID IMDb de l'épisode).
       const tvId = info.seriesId || info.imdb_id;
       const hasSE = info.season != null && info.episode != null;
       if (hasSE) {
         return `${BASE_URL}/tv/${encodeURIComponent(tvId)}/${encodeURIComponent(info.season)}/${encodeURIComponent(info.episode)}?autonext=1`;
       }
-      // Fallback : si l'ID URL n'est pas l'ID série (cas rare), on passe par la page série.
       return `${BASE_URL}/tv/${encodeURIComponent(tvId)}?autonext=1`;
     }
 
